@@ -217,6 +217,119 @@ def main() -> int:
         call("POST", f"/api/jobs/{job2['id']}/cancel", expect=200)
         j2 = call("GET", f"/api/jobs/{job2['id']}")
         check("取消请求已持久登记", j2["cancel_requested"] is True)
+
+        print("== 13. TAR.GZ 通道：样本导入与范围索引 ==")
+        sess = call("POST", "/api/tgz/samples/standard", expect=200)
+        sid = sess["session_id"]
+        check("标准样包索引出成员", len(sess["members"]) == 13)
+        check("硬链接数量正确", sess["index"]["link_count"] == 5)
+        check("扫描解码量=展开流大小（非源包大小）",
+              sess["metrics"]["scan_decoded_bytes"] == sess["index"]["uncompressed_bytes"]
+              and sess["index"]["uncompressed_bytes"] != sess["index"]["compressed_bytes"])
+        by_path = {m["path"]: m for m in sess["members"]}
+        check("前向硬链接已解析",
+              by_path["alias/early-to-tail.txt"]["resolution"]["status"] == "resolved")
+        check("多级链解析出完整链路",
+              by_path["alias/chain-a.txt"]["resolution"]["chain"]
+              == ["alias/chain-a.txt", "alias/chain-b.txt", "tail/last.txt"])
+        check("初始状态为已索引（未内容已核）",
+              all("已索引" in m["states"] and "内容已核" not in m["states"]
+                  for m in sess["members"]))
+
+        print("== 14. 预览：头尾往返、别名同一内容源、指标如实 ==")
+        head = by_path["head/first.txt"]["seq"]
+        tail = by_path["tail/last.txt"]["seq"]
+        alias_head = by_path["alias/to-head.txt"]["seq"]
+        p_head = call("POST", f"/api/tgz/{sid}/preview", {"seq": head}, 200)
+        check("头部预览有实际解码量且暂存增长",
+              p_head["decoded_bytes_this_preview"] > 0 and p_head["staged_bytes"] > 0)
+        p_tail = call("POST", f"/api/tgz/{sid}/preview", {"seq": tail}, 200)
+        check("跳到尾部需重放解码大片前缀",
+              p_tail["decoded_bytes_this_preview"] > 1_000_000)
+        p_head2 = call("POST", f"/api/tgz/{sid}/preview", {"seq": head}, 200)
+        check("往返回到头部命中缓存（解码量为 0）",
+              p_head2["cache_hit"] is True and p_head2["decoded_bytes_this_preview"] == 0)
+        p_alias = call("POST", f"/api/tgz/{sid}/preview", {"seq": alias_head}, 200)
+        check("别名预览回到同一内容源且内容一致",
+              p_alias["source_seq"] == head and p_alias["text"] == p_head["text"])
+        sess = call("GET", f"/api/tgz/{sid}")
+        head_view = next(m for m in sess["members"] if m["path"] == "head/first.txt")
+        check("预览后成员状态变为内容已核", "内容已核" in head_view["states"])
+
+        print("== 15. 坏样本被明确拒绝（截断/坏头/填充边界/扩展类型）==")
+        for kind in ("truncated", "bad-gzip-crc", "bad-header", "bad-padding",
+                     "symlink", "pax", "non-utf8", "abs-path", "dup-path"):
+            r = call("POST", f"/api/tgz/samples/{kind}", expect=422)
+            check(f"坏样本 {kind} 被 422 拒绝", r.get("error") == "unsupported_tgz")
+        ghost = call("POST", "/api/tgz/samples/embedded-header", expect=200)
+        check("载荷里像头的字节未被当作成员",
+              [m["path"] for m in ghost["members"]] == ["real", "real/a.txt", "real/b.txt"])
+        call("DELETE", f"/api/tgz/{ghost['session_id']}")
+
+        print("== 16. 坏链接：列明不能物化，导出整体拒绝 ==")
+        bad = call("POST", "/api/tgz/samples/bad-links", expect=200)
+        bsid = bad["session_id"]
+        unmat = {m["path"]: m["resolution"]["status"] for m in bad["unmaterializable"]}
+        check("环路/缺失/指向目录全部列明",
+              unmat.get("loop/x.txt") == "loop"
+              and unmat.get("dangling.txt") == "missing"
+              and unmat.get("dir-target.txt") == "dir_target")
+        b_by_path = {m["path"]: m for m in bad["members"]}
+        check("坏链接前端状态为链接未决",
+              "链接未决" in b_by_path["loop/x.txt"]["states"])
+        r = call("POST", f"/api/tgz/{bsid}/export",
+                 {"selected_seqs": [b_by_path["loop/x.txt"]["seq"],
+                                    b_by_path["ok/alias.txt"]["seq"]]}, expect=422)
+        check("含坏链接的导出被 422 拒绝且列明",
+              r.get("error") == "export_rejected"
+              and any("loop/x.txt" in p for p in r.get("problems", [])))
+        ok_exp = call("POST", f"/api/tgz/{bsid}/export",
+                      {"selected_seqs": [b_by_path["ok/alias.txt"]["seq"]]}, expect=200)
+        check("只选好链接导出成功", ok_exp["ok"] is True and ok_exp["file_count"] == 1)
+        call("DELETE", f"/api/tgz/{bsid}")
+
+        print("== 17. 导出：别名选中但目标未选，物化为普通文件 ==")
+        exp = call("POST", f"/api/tgz/{sid}/export",
+                   {"selected_seqs": [by_path["alias/early-to-tail.txt"]["seq"],
+                                      by_path["alias/to-head.txt"]["seq"]]}, expect=200)
+        check("导出重读核验全部通过", all(f["ok"] for f in exp["files"]))
+        check("导出只含两条别名路径", exp["file_count"] == 2)
+        # 下载产物并用 zipfile 独立复核
+        req = urllib.request.Request(
+            f"{BASE}/api/tgz/{sid}/exports/{exp['export_id']}/download",
+            headers={"Authorization": f"Bearer {TOKEN}"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            zip_bytes = resp.read()
+        import io
+        import zipfile
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            names = sorted(zf.namelist())
+            check("ZIP 中每条逻辑路径都是普通文件",
+                  names == ["alias/early-to-tail.txt", "alias/to-head.txt"]
+                  and all(not i.is_dir() for i in zf.infolist()))
+            check("别名内容 == 目标内容（未选目标也正确物化）",
+                  zf.read("alias/early-to-tail.txt") == p_tail["text"].encode()
+                  and zf.read("alias/to-head.txt") == p_head["text"].encode())
+        reg = call("POST", f"/api/tgz/{sid}/exports/{exp['export_id']}/register", expect=200)
+        check("导出 ZIP 可登记进 ZIP 工作台通道", reg["file_count"] == 2)
+
+        print("== 18. 更换源包失效、重新扫描、取消只删临时资源 ==")
+        archive_file = WORKSPACE / "tgz_archives" / f"{sess['archive_id']}.tar.gz"
+        check("受管原包存在", archive_file.is_file())
+        bad_pkg = WORKSPACE / "samples" / "sample-bad-links.tar.gz"
+        shutil.copyfile(bad_pkg, archive_file)  # 更换源包
+        sess2 = call("GET", f"/api/tgz/{sid}")
+        check("源包更换后会话标记失效", sess2["stale"] is True)
+        r = call("POST", f"/api/tgz/{sid}/preview", {"seq": head}, expect=409)
+        check("失效会话拒绝预览", r.get("error") == "tgz_state")
+        sess3 = call("POST", f"/api/tgz/{sid}/rescan", expect=200)
+        check("重新扫描后恢复且缓存清空",
+              sess3["stale"] is False and sess3["staged_bytes"] == 0)
+        r = call("DELETE", f"/api/tgz/{sid}", expect=200)
+        check("取消只删临时资源", r.get("archive_kept") is True)
+        check("受管原包在取消后保留", archive_file.is_file())
+        check("会话目录已删除", not (WORKSPACE / "tgz_sessions" / sid).exists())
+        call("GET", f"/api/tgz/{sid}", expect=409)
     finally:
         server.send_signal(signal.SIGTERM)
         try:

@@ -76,6 +76,40 @@ export const api = {
   failInject: (id, payload) => request("POST", `/api/jobs/${id}/fail-inject`, payload),
   recover: (id) => request("POST", `/api/jobs/${id}/recover`),
   verify: (id) => request("GET", `/api/jobs/${id}/verify`),
+
+  // ---- TAR.GZ 独立导入通道 ----
+  tgzUpload: (file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return request("POST", "/api/tgz/upload", fd);
+  },
+  tgzSample: (kind) => request("POST", `/api/tgz/samples/${kind}`),
+  tgzSessions: () => request("GET", "/api/tgz/sessions"),
+  tgzSession: (id) => request("GET", `/api/tgz/${id}`),
+  tgzPreview: (id, seq) => request("POST", `/api/tgz/${id}/preview`, { seq }),
+  tgzExport: (id, selected_seqs) =>
+    request("POST", `/api/tgz/${id}/export`, { selected_seqs }),
+  tgzRescan: (id) => request("POST", `/api/tgz/${id}/rescan`),
+  tgzClearCache: (id) => request("POST", `/api/tgz/${id}/cache/clear`),
+  tgzDelete: (id) => request("DELETE", `/api/tgz/${id}`),
+  tgzRegisterExport: (id, exportId) =>
+    request("POST", `/api/tgz/${id}/exports/${exportId}/register`),
+  tgzDownload: async (id, exportId, filename) => {
+    const resp = await fetch(`/api/tgz/${id}/exports/${exportId}/download`, {
+      headers: { Authorization: `Bearer ${getToken()}` },
+    });
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      throw new ApiError(resp.status, data);
+    }
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename || `selected-${exportId}.zip`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
 };
 
 export const TRANSIENT_PHASES = new Set([

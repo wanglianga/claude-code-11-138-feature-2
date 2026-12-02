@@ -10,12 +10,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .manager import JobManager, ManagerError
 from .samples import build_bad_zip, build_sample_zip, build_target_sample
+from .samples_tgz import GOOD_KINDS, REJECTED_KINDS, build_sample_tgz
+from .tgzreader import TgzRejectedError
+from .tgzstore import ExportRejected, TgzService, TgzStateError
 from .zipreader import ZipRejectedError
 
 WORKSPACE = Path(os.environ.get("APP_WORKSPACE", "/data/workspace"))
@@ -34,6 +37,7 @@ DEFAULT_LIMITS = {
 }
 
 manager: JobManager | None = None
+tgz_service: TgzService | None = None
 
 
 class LoginIn(BaseModel):
@@ -53,9 +57,10 @@ def require_auth(authorization: str | None = Header(default=None)) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global manager
+    global manager, tgz_service
     WORKSPACE.mkdir(parents=True, exist_ok=True)
     manager = JobManager(WORKSPACE)
+    tgz_service = TgzService(WORKSPACE)
     summaries = manager.recover_on_startup()
     if summaries:
         print(f"[startup] 恢复处理: {summaries}")
@@ -123,6 +128,26 @@ class FailInjectIn(BaseModel):
 async def reject_handler(_request, exc: ZipRejectedError):
     return JSONResponse(status_code=422,
                         content={"error": "unsupported_zip", "detail": str(exc)})
+
+
+@app.exception_handler(TgzRejectedError)
+async def tgz_reject_handler(_request, exc: TgzRejectedError):
+    return JSONResponse(status_code=422,
+                        content={"error": "unsupported_tgz", "detail": str(exc),
+                                 "rejected": True})
+
+
+@app.exception_handler(ExportRejected)
+async def export_reject_handler(_request, exc: ExportRejected):
+    return JSONResponse(status_code=422,
+                        content={"error": "export_rejected", "detail": str(exc),
+                                 "problems": exc.problems})
+
+
+@app.exception_handler(TgzStateError)
+async def tgz_state_handler(_request, exc: TgzStateError):
+    return JSONResponse(status_code=409,
+                        content={"error": "tgz_state", "detail": str(exc)})
 
 
 @app.exception_handler(ManagerError)
@@ -294,6 +319,83 @@ def recover_job(job_id: str):
 @app.get("/api/jobs/{job_id}/verify")
 def verify_job(job_id: str):
     return manager.verify_job(job_id)
+
+
+# ---------------- TAR.GZ 独立导入通道 ----------------
+class TgzPreviewIn(BaseModel):
+    seq: int
+
+
+class TgzExportIn(BaseModel):
+    selected_seqs: list[int] = Field(min_length=1)
+
+
+@app.post("/api/tgz/upload")
+async def tgz_upload(file: UploadFile):
+    content = await file.read()
+    if not content:
+        raise HTTPException(400, "上传文件为空")
+    return tgz_service.import_archive(file.filename or "uploaded.tar.gz", content)
+
+
+@app.post("/api/tgz/samples/{kind}")
+def tgz_sample(kind: str):
+    """生成样本并导入通道；坏样本在扫描阶段被明确拒绝（422）。"""
+    if kind not in GOOD_KINDS + REJECTED_KINDS:
+        raise HTTPException(400, f"kind 必须是 {GOOD_KINDS + REJECTED_KINDS}")
+    path = WORKSPACE / "samples" / f"sample-{kind}.tar.gz"
+    build_sample_tgz(path, kind)
+    return tgz_service.import_from_file(path, path.name)
+
+
+@app.get("/api/tgz/sessions")
+def tgz_sessions():
+    return tgz_service.list_sessions()
+
+
+@app.get("/api/tgz/{session_id}")
+def tgz_session(session_id: str):
+    return tgz_service.session_view(session_id)
+
+
+@app.post("/api/tgz/{session_id}/preview")
+def tgz_preview(session_id: str, body: TgzPreviewIn):
+    return tgz_service.preview(session_id, body.seq)
+
+
+@app.post("/api/tgz/{session_id}/export")
+def tgz_export(session_id: str, body: TgzExportIn):
+    return tgz_service.export(session_id, body.selected_seqs)
+
+
+@app.get("/api/tgz/{session_id}/exports/{export_id}/download")
+def tgz_download(session_id: str, export_id: str):
+    path = tgz_service.export_path(session_id, export_id)
+    return FileResponse(path, media_type="application/zip",
+                        filename=f"selected-{export_id}.zip")
+
+
+@app.post("/api/tgz/{session_id}/exports/{export_id}/register")
+def tgz_register_export(session_id: str, export_id: str):
+    """把导出的 ZIP 登记进 ZIP 解压工作台通道。"""
+    path = tgz_service.export_path(session_id, export_id)
+    return manager.save_archive(f"tgz-export-{export_id}.zip", path.read_bytes())
+
+
+@app.post("/api/tgz/{session_id}/rescan")
+def tgz_rescan(session_id: str):
+    return tgz_service.rescan(session_id)
+
+
+@app.post("/api/tgz/{session_id}/cache/clear")
+def tgz_clear_cache(session_id: str):
+    return tgz_service.clear_cache(session_id)
+
+
+@app.delete("/api/tgz/{session_id}")
+def tgz_delete(session_id: str):
+    """取消会话：只删除本次临时资源，保留受管原包。"""
+    return tgz_service.delete_session(session_id)
 
 
 # ---------------- 前端静态资源（生产模式） ----------------

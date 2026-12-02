@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   api, clearToken, getToken, PHASE_LABELS, TRANSIENT_PHASES,
 } from "./api.js";
+import TgzPanel from "./TgzPanel.jsx";
 
 const TERMINAL = new Set([
   "committed", "failed", "cancelled", "rolled_back", "needs_manual_recovery",
@@ -57,7 +58,7 @@ function Login({ onLogin }) {
   return (
     <div className="login-wrap">
       <form className="card login-card" onSubmit={submit}>
-        <h2><span className="step-no">🔐</span> ZIP 解压工作台登录</h2>
+        <h2><span className="step-no">🔐</span> 归档工作台登录</h2>
         {banner("error", error)}
         <label>用户名</label>
         <input value={username} onChange={(e) => setUsername(e.target.value)} />
@@ -87,11 +88,34 @@ const SAMPLE_KINDS = [
 
 export default function App() {
   const [user, setUser] = useState(() => (getToken() ? "session" : ""));
+  const [tab, setTab] = useState("zip");
   if (!user) return <Login onLogin={setUser} />;
-  return <Workbench username={user} onLogout={() => { clearToken(); setUser(""); }} />;
+  const logout = () => { clearToken(); setUser(""); };
+  return (
+    <div>
+      <header className="app-header">
+        <h1>🗜️ 归档工作台</h1>
+        <div className="pill-group">
+          <button className={tab === "zip" ? "active" : ""} onClick={() => setTab("zip")}>
+            ZIP 解压工作台
+          </button>
+          <button className={tab === "tgz" ? "active" : ""} onClick={() => setTab("tgz")}>
+            TAR.GZ 导入通道
+          </button>
+        </div>
+        <div className="user">
+          <span>{user}</span>
+          <button className="small" onClick={logout}>退出登录</button>
+        </div>
+      </header>
+      {tab === "zip"
+        ? <Workbench />
+        : <TgzPanel />}
+    </div>
+  );
 }
 
-function Workbench({ username, onLogout }) {
+function Workbench() {
   const [archives, setArchives] = useState([]);
   const [targets, setTargets] = useState([]);
   const [jobs, setJobs] = useState([]);
@@ -331,16 +355,7 @@ function Workbench({ username, onLogout }) {
   const busy = job && !TERMINAL.has(job.phase);
 
   return (
-    <div>
-      <header className="app-header">
-        <h1>🗜️ ZIP 浏览与解压工作台</h1>
-        <div className="user">
-          <span>{username}</span>
-          <button className="small" onClick={onLogout}>退出登录</button>
-        </div>
-      </header>
-
-      <div className="layout">
+    <div className="layout">
         {notice && banner(notice.kind, notice.text)}
 
         <section className="card">
@@ -657,7 +672,6 @@ function Workbench({ username, onLogout }) {
             </tbody>
           </table>
         </section>
-      </div>
     </div>
   );
 }
